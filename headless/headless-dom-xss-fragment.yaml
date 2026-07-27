@@ -1,0 +1,195 @@
+# ==============================================================================
+# USAGE
+# ==============================================================================
+#
+# IMPORTANT: do NOT pass -dast for this template (unlike headless-xss.yaml and
+# headless-dom-xss.yaml). Nuclei's -dast flag only runs templates that use the
+# `fuzzing:` mechanism; this template intentionally does NOT use `fuzzing:`
+# (fragment injection is done via a fixed `payloads:` list referenced directly
+# in the navigate() URL, since `fuzzing.part` has no fragment option -- see
+# "Why this is a SEPARATE template" below). Passing -dast here causes Nuclei
+# to print "No DAST templates found" and skip the template entirely (verified).
+#
+# Standard scan (uses the 4 built-in DOM-XSS payloads below):
+#
+#   nuclei -t <path-to-template>/headless-dom-xss-fragment.yaml -headless -u "<target-url>"
+#
+# Example:
+#
+#   nuclei -t ~/k11h/nuclei-templates-custom/headless/headless-dom-xss-fragment.yaml \
+#     -headless -u "https://example.com/page"
+#
+# ------------------------------------------------------------------------------
+#
+# Custom payload (REPLACES the 4 built-in payloads, not additive):
+# pass your own payload via -var custom_payload="<your-payload>"
+#
+#   nuclei -t <path-to-template>/headless-dom-xss-fragment.yaml -headless \
+#     -u "<target-url>" -var custom_payload="<your-payload>"
+#
+# Examples:
+#
+#   nuclei -t ~/k11h/nuclei-templates-custom/headless/headless-dom-xss-fragment.yaml \
+#     -headless -u "https://example.com/page" \
+#     -var custom_payload="<details open ontoggle=alert(1)>"
+#
+# ------------------------------------------------------------------------------
+#
+# Why this is a SEPARATE template from headless-dom-xss.yaml:
+# - Different source: this template targets the URL FRAGMENT (the part after
+#   "#", e.g. location.hash), while headless-dom-xss.yaml targets query/path.
+# - The fragment is never sent to the server (per URL spec), so it cannot be
+#   fuzzed via Nuclei's `fuzzing.part` mechanism (query/header/path/body/
+#   cookie/request only -- no "fragment" option exists). Injection is done by
+#   constructing the full navigate() URL per payload instead of using fuzzing.
+# - This is the classic DOM-XSS pattern described by OWASP
+#   (https://owasp.org/www-community/attacks/DOM_Based_XSS): a page reads
+#   location.hash client-side and writes it into a sink (e.g. innerHTML)
+#   without any server round-trip -- server-side/reflection-based scanners
+#   structurally cannot see this class of bug at all.
+# - Verified empirically: a local test page reading location.hash into
+#   innerHTML was NOT detected by headless-dom-xss.yaml (query/path fuzzing
+#   only) but WAS detected by this template (fragment injection, 1 request
+#   to first match).
+# - PortSwigger (https://portswigger.net/web-security/cross-site-scripting/dom-based)
+#   confirms fragment as one of the three main DOM-XSS sources (query, path,
+#   fragment) and notes that Chrome/Firefox/Safari URL-encode location.hash --
+#   this is why the fragment payload below is wrapped in url_encode().
+# - Known limitation: this template only covers the "read hash once on page
+#   load" pattern. It does NOT cover the jQuery hashchange-event variant
+#   (PortSwigger's "$(location.hash)" selector sink), which requires
+#   triggering a hashchange event after load -- out of scope here.
+# - Note on a documented discrepancy: PortSwigger states innerHTML sinks
+#   never fire svg onload events on any modern browser. Our own tests (see
+#   headless-dom-xss.yaml) show <svg onload=...> DOES fire via innerHTML
+#   under Nuclei's Chromium-based headless engine. We trust our own verified
+#   result over the doc claim for payload selection here.
+#
+# False-positive guard:
+# - Every default payload embeds a per-scan random number ({{num}}) inside the
+#   alert() call, and the matcher requires the dialog message to equal that
+#   exact number (reflected_message == num). Same mechanism as
+#   headless-dom-xss.yaml and headless-xss.yaml.
+# - The custom_scan block (when -var custom_payload is set) only checks
+#   reflected == true, without the num check. This is intentional and cannot
+#   be worked around: values passed via -var are inserted literally and are
+#   NOT re-templated, so a payload like
+#   -var 'custom_payload=<img src=1 onerror=alert({{num}})>' would send the
+#   literal string "{{num}}" to the target instead of the actual random
+#   number (verified in the sibling templates). If false-positive protection
+#   matters for a specific manual run, use a payload with your own unique/
+#   unguessable marker string instead, e.g.
+#   -var 'custom_payload=<img src=1 onerror=alert("k11h_check_1")>'.
+#
+# Notes:
+# - Leave custom_payload unset (default) to run all 4 built-in payloads
+#   (default_scan block below, stops at first match).
+# - When custom_payload is set, ONLY that single payload is sent (1 request,
+#   custom_scan block below) -- the 4 defaults are not sent at all.
+# - Implemented via Nuclei's `flow` conditional execution: exactly one of the
+#   two headless blocks runs per scan, never both (same pattern as
+#   headless-xss.yaml / headless-dom-xss.yaml).
+# - Payload injection is done via a fixed `payloads:` list referenced directly
+#   in the navigate() URL string (NOT via `fuzzing:`, which has no fragment
+#   support). stop-at-first-match still applies across the payload list.
+# - Only single string payloads are supported via -var (no file paths --
+#   Nuclei does not variable-substitute file-based payload references).
+#
+# ==============================================================================
+
+id: k11h-dom-xss-fragment-headless
+info:
+  name: K11H DOM-based XSS Detection - URL Fragment (Headless Dialog)
+  author: k11h
+  severity: high
+  description: |
+    Detects DOM-based Cross-Site Scripting (XSS) vulnerabilities where the
+    URL fragment (location.hash) is read client-side and written into a
+    dangerous sink (e.g. innerHTML), without any server round-trip. This
+    class of DOM XSS is invisible to reflection-based/server-side scanners
+    since the fragment is never sent to the server.
+  reference:
+    - https://owasp.org/www-community/attacks/DOM_Based_XSS
+    - https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/11-Client-side_Testing/01-Testing_for_DOM-based_Cross_Site_Scripting
+    - https://portswigger.net/web-security/cross-site-scripting/dom-based
+  tags: xss,dom,fragment,headless
+
+variables:
+  num: "{{rand_int(10000, 99999)}}"  # Per-scan random marker, embedded in default
+                                      # payloads and checked in the matcher to
+                                      # rule out false positives from unrelated
+                                      # dialogs already present on the page.
+  custom_payload: ""                 # Optional: supply your own payload to REPLACE
+                                      # the 4 built-in defaults (not additive).
+                                      # Empty (default) = use the 4 built-in payloads.
+                                      # Override: -var custom_payload="<your-payload>"
+
+flow: |
+  if (template["custom_payload"] == "") {
+    headless("default_scan")
+  } else {
+    headless("custom_scan")
+  }
+
+headless:
+  - id: default_scan
+    steps:
+      - action: navigate
+        args:
+          url: "{{BaseURL}}#{{url_encode(dom_xss)}}"
+
+      - action: waitdialog
+        name: reflected
+        args:
+          max-duration: "3s"
+
+    stop-at-first-match: true
+
+    payloads:
+      dom_xss:
+        - "<img src=1 onerror=alert({{num}})>"                # Most reliable cross-browser innerHTML sink vector
+        - "<svg onload=alert({{num}})>"                        # Fires via innerHTML on Chromium (Nuclei's headless engine)
+        - "<details open ontoggle=alert({{num}})>"             # Fires immediately on DOM insertion when 'open' is set
+        - "<video><source onerror=alert({{num}})>"             # Fires on invalid media source load
+
+    matchers:
+      - type: dsl
+        dsl:
+          - reflected == true
+          - reflected_message == num
+        condition: and
+
+    extractors:
+      - type: dsl
+        dsl:
+          - 'host'
+        name: request_url
+
+  - id: custom_scan
+    steps:
+      - action: navigate
+        args:
+          url: "{{BaseURL}}#{{url_encode(dom_xss)}}"
+
+      - action: waitdialog
+        name: reflected
+        args:
+          max-duration: "3s"
+
+    stop-at-first-match: true
+
+    payloads:
+      dom_xss:
+        - "{{custom_payload}}"
+
+    matchers:
+      - type: dsl
+        dsl:
+          - reflected == true
+
+    extractors:
+      - type: dsl
+        dsl:
+          - 'host'
+        name: request_url
+

@@ -1,0 +1,198 @@
+# ==============================================================================
+# USAGE
+# ==============================================================================
+#
+# Standard scan (uses the 4 built-in DOM-XSS payloads below):
+#
+#   nuclei -t <path-to-template>/headless-dom-xss.yaml -headless -dast -u "<target-url>"
+#
+# Example:
+#
+#   nuclei -t ~/k11h/nuclei-templates-custom/headless/headless-dom-xss.yaml \
+#     -headless -dast -u "https://example.com/search?q=1"
+#
+# ------------------------------------------------------------------------------
+#
+# Custom payload (REPLACES the 4 built-in payloads, not additive):
+# pass your own payload via -var custom_payload="<your-payload>"
+#
+#   nuclei -t <path-to-template>/headless-dom-xss.yaml -headless -dast \
+#     -u "<target-url>" -var custom_payload="<your-payload>"
+#
+# Examples:
+#
+#   nuclei -t ~/k11h/nuclei-templates-custom/headless/headless-dom-xss.yaml \
+#     -headless -dast -u "https://example.com/search?q=1" \
+#     -var custom_payload="<details open ontoggle=alert(1)>"
+#
+#   nuclei -t ~/k11h/nuclei-templates-custom/headless/headless-dom-xss.yaml \
+#     -headless -dast -u "https://example.com/search?q=1" \
+#     -var custom_payload="<video><source onerror=alert(1)>"
+#
+# ------------------------------------------------------------------------------
+#
+# Why this is a SEPARATE template from headless-xss.yaml:
+# - Different vulnerability class: reflected/server-side XSS (headless-xss.yaml)
+#   vs. client-side DOM XSS (this template). Different tags, different scope.
+# - Different payload set: DOM sinks like innerHTML strip/ignore <script> tags
+#   on all modern browsers, so reflected-XSS payloads (<script>alert(1)</script>)
+#   largely do NOT fire here. Event-handler vectors (onerror, onload, ontoggle)
+#   are what actually execute on DOM insertion. Verified empirically against a
+#   local innerHTML-sink test page (Nuclei's headless browser is Chromium,
+#   where e.g. <svg onload=...> does fire via innerHTML -- this differs from
+#   Firefox, see https://portswigger.net/web-security/cross-site-scripting/dom-based).
+# - Different fuzzing strategy: postfix on query (and path), single mode --
+#   matches how DOM sinks typically read location.search / location.pathname.
+# - Keeping detection logic per vuln-class isolated limits blast radius if one
+#   template needs fixing (see headless-xss.yaml history for why that matters).
+#
+# False-positive guard:
+# - Every default payload embeds a per-scan random number ({{num}}) inside the
+#   alert() call, and the matcher requires the dialog message to equal that
+#   exact number (reflected_message == num). This prevents matching on
+#   unrelated dialogs already present on the page (cookie banners, existing
+#   alert() calls, etc.) -- verified against a page with a pre-existing,
+#   unrelated alert().
+# - The custom_scan block (when -var custom_payload is set) only checks
+#   reflected == true, without the num check. This is intentional and cannot
+#   be worked around: values passed via -var are inserted literally and are
+#   NOT re-templated, so a payload like
+#   -var 'custom_payload=<img src=1 onerror=alert({{num}})>' would send the
+#   literal string "{{num}}" to the target instead of the actual random
+#   number (verified). If false-positive protection matters for a specific
+#   manual run, use a payload with your own unique/unguessable marker string
+#   instead, e.g. -var 'custom_payload=<img src=1 onerror=alert("k11h_check_1")>'.
+#
+# Notes:
+# - Leave custom_payload unset (default) to run all 4 built-in payloads
+#   (default_scan block below, stops at first match).
+# - When custom_payload is set, ONLY that single payload is sent (1 request,
+#   custom_scan block below) -- the 4 defaults are not sent at all.
+# - Implemented via Nuclei's `flow` conditional execution: exactly one of the
+#   two headless blocks runs per scan, never both (same pattern as
+#   headless-xss.yaml -- do NOT use a per-payload DSL ternary instead, it
+#   still fires all requests even when blanked, see headless-xss.yaml header).
+# - Only single string payloads are supported via -var (no file paths --
+#   Nuclei does not variable-substitute file-based payload references).
+#
+# ==============================================================================
+
+id: k11h-dom-xss-headless
+info:
+  name: K11H DOM-based XSS Detection - Headless Dialog
+  author: k11h
+  severity: high
+  description: |
+    Detects DOM-based Cross-Site Scripting (XSS) vulnerabilities by injecting
+    event-handler-based payloads into the query string and watching for a
+    browser dialog whose message matches a per-scan random marker.
+  reference:
+    - https://portswigger.net/web-security/cross-site-scripting/dom-based
+    - https://github.com/projectdiscovery/nuclei-templates/blob/main/dast/vulnerabilities/xss/dom-xss.yaml
+    - https://docs.projectdiscovery.io/templates/protocols/headless-examples#dom-xss-detection
+  tags: xss,dom,headless
+
+variables:
+  num: "{{rand_int(10000, 99999)}}"  # Per-scan random marker, embedded in default
+                                      # payloads and checked in the matcher to
+                                      # rule out false positives from unrelated
+                                      # dialogs already present on the page.
+  custom_payload: ""                 # Optional: supply your own payload to REPLACE
+                                      # the 4 built-in defaults (not additive).
+                                      # Empty (default) = use the 4 built-in payloads.
+                                      # Override: -var custom_payload="<your-payload>"
+
+flow: |
+  if (template["custom_payload"] == "") {
+    headless("default_scan")
+  } else {
+    headless("custom_scan")
+  }
+
+headless:
+  - id: default_scan
+    steps:
+      - action: navigate
+        args:
+          url: "{{BaseURL}}"
+
+      - action: waitdialog
+        name: reflected
+        args:
+          max-duration: "3s"
+
+    stop-at-first-match: true
+
+    payloads:
+      dom_xss:
+        - "<img src=1 onerror=alert({{num}})>"                # Most reliable cross-browser innerHTML sink vector (PortSwigger-recommended)
+        - "<svg onload=alert({{num}})>"                        # Fires via innerHTML on Chromium (Nuclei's headless engine)
+        - "<details open ontoggle=alert({{num}})>"             # Fires immediately on DOM insertion when 'open' is set
+        - "<video><source onerror=alert({{num}})>"             # Fires on invalid media source load
+
+    fuzzing:
+      - part: query
+        type: postfix
+        mode: single
+        fuzz:
+          - "{{url_encode(dom_xss)}}"
+
+      - part: path
+        type: postfix
+        mode: single
+        fuzz:
+          - "{{dom_xss}}"
+
+    matchers:
+      - type: dsl
+        dsl:
+          - reflected == true
+          - reflected_message == num
+        condition: and
+
+    extractors:
+      - type: dsl
+        dsl:
+          - 'host'
+        name: request_url
+
+  - id: custom_scan
+    steps:
+      - action: navigate
+        args:
+          url: "{{BaseURL}}"
+
+      - action: waitdialog
+        name: reflected
+        args:
+          max-duration: "3s"
+
+    stop-at-first-match: true
+
+    payloads:
+      dom_xss:
+        - "{{custom_payload}}"
+
+    fuzzing:
+      - part: query
+        type: postfix
+        mode: single
+        fuzz:
+          - "{{url_encode(dom_xss)}}"
+
+      - part: path
+        type: postfix
+        mode: single
+        fuzz:
+          - "{{dom_xss}}"
+
+    matchers:
+      - type: dsl
+        dsl:
+          - reflected == true
+
+    extractors:
+      - type: dsl
+        dsl:
+          - 'host'
+        name: request_url
